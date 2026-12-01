@@ -1,0 +1,1007 @@
+// Supabase Deno Edge Function: customer-statement-share
+// - POST (Owner JWT required): LIST_ALL | GET_STATUS | CREATE_OR_ENABLE | DISABLE | REGENERATE | UPDATE_SECURITY
+// - GET ?token=<raw> [&format=json]: Public read-only live HTML statement (optional PIN gate & expiry)
+// - POST ?token=<raw> (public PIN verify): validates PIN with rate-limiting & sets short-lived signed cookie.
+
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-share-unlock",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
+
+function jsonResponse(payload: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+function htmlResponse(html: string, status = 200, extraHeaders: Record<string, string> = {}) {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store, max-age=0",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy":
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:;",
+      ...extraHeaders,
+    },
+  });
+}
+
+function escapeHtml(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function base64UrlToBytes(str: string): Uint8Array {
+  const b64 = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function hashPinWithSalt(pin: string, saltHex?: string): Promise<{ hashHex: string; saltHex: string }> {
+  const resolvedSalt = saltHex ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(pin),
+    { name: "PBKDF2" },
+    false,
+    ["deriveBits"]
+  );
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt: new TextEncoder().encode(resolvedSalt),
+      iterations: 65536,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    256
+  );
+  return { hashHex: bytesToHex(new Uint8Array(derived)), saltHex: resolvedSalt };
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function deriveAesKey(secretSeed: string): Promise<CryptoKey> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secretSeed));
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptToken(rawToken: string, secretSeed: string): Promise<string> {
+  const key = await deriveAesKey(secretSeed);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(rawToken)
+  );
+  return `${bytesToBase64Url(iv)}.${bytesToBase64Url(new Uint8Array(encrypted))}`;
+}
+
+async function decryptToken(ciphertext: string, secretSeed: string): Promise<string> {
+  const parts = String(ciphertext || "").split(".");
+  if (parts.length !== 2) return "";
+  try {
+    const key = await deriveAesKey(secretSeed);
+    const iv = base64UrlToBytes(parts[0]);
+    const data = base64UrlToBytes(parts[1]);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
+    return new TextDecoder().decode(plain);
+  } catch {
+    return "";
+  }
+}
+
+async function signPinUnlockCookie(linkId: string, tokenHash: string, secret: string): Promise<string> {
+  const exp = Math.floor(Date.now() / 1000) + 1800; // 30 minutes
+  const payload = `${linkId}:${tokenHash.slice(0, 16)}:${exp}`;
+  const mac = await sha256Hex(`${payload}:${secret}`);
+  return `${payload}:${mac}`;
+}
+
+async function verifyPinUnlockCookie(cookieVal: string, linkId: string, tokenHash: string, secret: string): Promise<boolean> {
+  const parts = cookieVal.split(":");
+  if (parts.length !== 4) return false;
+  const [cLinkId, cTokPrefix, cExpStr, cMac] = parts;
+  if (cLinkId !== linkId || cTokPrefix !== tokenHash.slice(0, 16)) return false;
+  const exp = Number(cExpStr);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  const expectedMac = await sha256Hex(`${cLinkId}:${cTokPrefix}:${cExpStr}:${secret}`);
+  return constantTimeEqual(cMac, expectedMac);
+}
+
+function parseCookie(req: Request, name: string): string {
+  const raw = req.headers.get("cookie") ?? "";
+  for (const part of raw.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return decodeURIComponent(rest.join("="));
+  }
+  return "";
+}
+
+function generateSecureToken(): string {
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+function isExpired(expiresAt: unknown): boolean {
+  if (!expiresAt) return false;
+  const ms = new Date(String(expiresAt)).getTime();
+  return Number.isFinite(ms) && ms <= Date.now();
+}
+
+function formatMinor(minor: number, scale: number, currencyCode: string): string {
+  const safeScale = Math.max(0, Math.min(4, Number.isFinite(scale) ? scale : 2));
+  const abs = Math.abs(minor);
+  const div = Math.pow(10, safeScale);
+  const val = (abs / div).toLocaleString("en-US", {
+    minimumFractionDigits: safeScale,
+    maximumFractionDigits: safeScale,
+  });
+  const sign = minor < 0 ? "-" : "";
+  return `${sign}${val} ${currencyCode}`;
+}
+
+function formatLiveDate(iso: string | Date, timezone: string, calendarPref: string, hijriOffsetDays: number): string {
+  const d = iso instanceof Date ? iso : new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso ?? "");
+  const tz = timezone && timezone.trim().length > 0 ? timezone.trim() : "Asia/Riyadh";
+  const pref = (calendarPref || "BOTH").toUpperCase();
+  const offset = Math.max(-2, Math.min(2, Number(hijriOffsetDays || 0)));
+
+  let greg = "";
+  try {
+    greg = new Intl.DateTimeFormat("ar-SA-u-nu-latn", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(d);
+  } catch {
+    greg = d.toISOString().slice(0, 16).replace("T", " ");
+  }
+
+  let hijri = "";
+  try {
+    const shifted = new Date(d.getTime() + offset * 86400 * 1000);
+    hijri = new Intl.DateTimeFormat("ar-SA-u-ca-islamic-umalqura-nu-latn", {
+      timeZone: tz,
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    }).format(shifted);
+  } catch {
+    hijri = "";
+  }
+
+  if (pref === "GREGORIAN" || !hijri) return greg;
+  if (pref === "HIJRI") return hijri;
+  return `${greg} • ${hijri}`;
+}
+
+function buildPublicShareUrl(reqUrl: string, supabaseUrl: string, rawToken: string): string {
+  const cleanSupabase = supabaseUrl.replace(/\/+$/, "");
+  const originBase = cleanSupabase || new URL(reqUrl).origin;
+  return `${originBase}/functions/v1/customer-statement-share?token=${encodeURIComponent(rawToken)}`;
+}
+
+async function buildLiveStatementPayload(adminClient: ReturnType<typeof createClient>, linkRow: Record<string, unknown>) {
+  const businessId = String(linkRow.business_id);
+  const customerId = String(linkRow.customer_id);
+
+  const [{ data: biz }, { data: customer }, { data: txs }, { data: currs }] = await Promise.all([
+    adminClient
+      .from("businesses")
+      .select("*")
+      .eq("id", businessId)
+      .single(),
+    adminClient
+      .from("customers")
+      .select("id, display_name, phone, is_archived, merged_into_customer_id, updated_at")
+      .eq("id", customerId)
+      .eq("business_id", businessId)
+      .single(),
+    adminClient
+      .from("financial_transactions")
+      .select("id, tx_kind, amount_minor, currency_code, minor_scale, description, payment_method, receipt_number, entry_timestamp, updated_at")
+      .eq("business_id", businessId)
+      .eq("customer_id", customerId)
+      .eq("is_deleted", false)
+      .in("tx_kind", ["DEBT", "PAYMENT"])
+      .order("entry_timestamp", { ascending: true })
+      .order("created_at", { ascending: true }),
+    adminClient
+      .from("business_currencies")
+      .select("currency_code, short_symbol, minor_scale")
+      .eq("business_id", businessId)
+      .eq("is_active", true),
+  ]);
+
+  if (!biz || !customer || customer.is_archived || customer.merged_into_customer_id) {
+    return null;
+  }
+
+  const scaleMap = new Map<string, number>();
+  for (const c of currs ?? []) scaleMap.set(String(c.currency_code).toUpperCase(), Number(c.minor_scale ?? 2));
+
+  const runningByCurrency = new Map<string, number>();
+  const totalsByCurrency = new Map<string, { debt: number; payment: number; net: number; scale: number }>();
+
+  const rows = (txs ?? []).map((tx: Record<string, unknown>) => {
+    const curr = String(tx.currency_code || biz.currency_code || "TRY").toUpperCase();
+    const scale = Number(tx.minor_scale ?? scaleMap.get(curr) ?? 2);
+    const amount = Number(tx.amount_minor ?? 0);
+    const kind = String(tx.tx_kind || "DEBT");
+    const prevRun = runningByCurrency.get(curr) ?? 0;
+    const nextRun = kind === "DEBT" ? prevRun + amount : prevRun - amount;
+    runningByCurrency.set(curr, nextRun);
+
+    const prevTot = totalsByCurrency.get(curr) ?? { debt: 0, payment: 0, net: 0, scale };
+    if (kind === "DEBT") prevTot.debt += amount;
+    else prevTot.payment += amount;
+    prevTot.net = nextRun;
+    totalsByCurrency.set(curr, prevTot);
+
+    return {
+      id: String(tx.id),
+      tx_kind: kind,
+      kind_label: kind === "DEBT" ? "دين عليه" : "دفعة / تحصيل",
+      amount_minor: amount,
+      amount_formatted: formatMinor(amount, scale, curr),
+      running_formatted: formatMinor(nextRun, scale, curr),
+      currency_code: curr,
+      description: String(tx.description || ""),
+      receipt_number: tx.receipt_number ? String(tx.receipt_number) : "",
+      date_formatted: formatLiveDate(
+        String(tx.entry_timestamp),
+        String(biz.timezone || "Asia/Riyadh"),
+        String(biz.calendar_preference || "BOTH"),
+        Number(biz.hijri_offset_days ?? 0)
+      ),
+    };
+  });
+
+  const balances = Array.from(totalsByCurrency.entries()).map(([curr, t]) => ({
+    currency_code: curr,
+    total_debt_formatted: formatMinor(t.debt, t.scale, curr),
+    total_payment_formatted: formatMinor(t.payment, t.scale, curr),
+    net_balance_minor: t.net,
+    net_balance_formatted: formatMinor(t.net, t.scale, curr),
+    status_label: t.net > 0 ? "رصيد مستحق" : t.net < 0 ? "رصيد دائن للعميل" : "خالص / مسدّد",
+  }));
+
+  return {
+    store_name: String(biz.store_name || "متجر ذِمَم"),
+    store_phone: String(biz.phone || ""),
+    store_address: String(biz.address || ""),
+    customer_name: String(customer.display_name || "عميل"),
+    customer_phone: String(customer.phone || ""),
+    generated_at_formatted: formatLiveDate(
+      new Date(),
+      String(biz.timezone || "Asia/Riyadh"),
+      String(biz.calendar_preference || "BOTH"),
+      Number(biz.hijri_offset_days ?? 0)
+    ),
+    last_data_updated_at: String(linkRow.last_data_updated_at || new Date().toISOString()),
+    balances,
+    rows: rows.reverse(),
+    row_count: rows.length,
+  };
+}
+
+function renderInactivePage(title: string, message: string, statusCode = 403): Response {
+  const html = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>${escapeHtml(title)} — ذِمَم | DHIMAM</title>
+<style>
+  body { font-family: system-ui, Tahoma, Arial, sans-serif; background:#F7FAF8; color:#0F1E17; margin:0; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; }
+  .card { max-width:460px; width:100%; background:#fff; border-radius:20px; padding:28px; box-shadow:0 12px 30px rgba(5,150,105,0.08); border:1px solid #DCE8E1; text-align:center; }
+  .badge { display:inline-block; background:#FCE8E6; color:#B3261E; padding:6px 14px; border-radius:99px; font-weight:bold; font-size:13px; margin-bottom:14px; }
+  h1 { margin:0 0 10px; font-size:20px; color:#059669; }
+  p { margin:0; line-height:1.7; color:#4E5D57; font-size:14px; }
+  .foot { margin-top:18px; font-size:12px; color:#6B7C74; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">رابط غير متاح</div>
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(message)}</p>
+    <div class="foot">ذِمَم | DHIMAM &bull; المطور: عبد الواحد</div>
+  </div>
+</body>
+</html>`;
+  return htmlResponse(html, statusCode);
+}
+
+function renderPinChallengePage(rawToken: string, errorMessage = ""): Response {
+  const html = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>تحقق من رمز الكشف — ذِمَم | DHIMAM</title>
+<style>
+  body { font-family: system-ui, Tahoma, Arial, sans-serif; background:#F7FAF8; color:#0F1E17; margin:0; display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; }
+  .card { max-width:420px; width:100%; background:#fff; border-radius:20px; padding:28px; box-shadow:0 14px 32px rgba(5,150,105,0.1); border:1px solid #DCE8E1; text-align:center; }
+  .badge { display:inline-block; background:#E6F7F0; color:#059669; padding:6px 14px; border-radius:99px; font-weight:bold; font-size:12px; margin-bottom:14px; }
+  h1 { margin:0 0 8px; font-size:20px; color:#0B6E4F; }
+  p { margin:0 0 18px; line-height:1.6; color:#4E5D57; font-size:14px; }
+  input { width:100%; padding:13px 16px; border:1.5px solid #CFE0D7; border-radius:12px; font-size:18px; text-align:center; letter-spacing:4px; margin-bottom:12px; }
+  button { width:100%; background:#059669; color:#fff; border:none; border-radius:12px; padding:13px; font-size:15px; font-weight:bold; cursor:pointer; }
+  .err { background:#FDECEC; color:#B3261E; border-radius:10px; padding:10px; font-size:13px; margin-bottom:12px; }
+  .foot { margin-top:16px; font-size:12px; color:#6B7C74; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">كشف حساب محمي برمز PIN</div>
+    <h1>أدخل رمز العرض</h1>
+    <p>هذا الكشف محمي برمز سري يقدمه لك صاحب المتجر للعرض فقط.</p>
+    ${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
+    <form method="POST" action="?token=${encodeURIComponent(rawToken)}">
+      <input type="hidden" name="action" value="VERIFY_PIN" />
+      <input type="password" name="pin" inputmode="numeric" maxlength="8" placeholder="••••" required autofocus />
+      <button type="submit">فتح كشف الحساب</button>
+    </form>
+    <div class="foot">ذِمَم | DHIMAM &bull; المطور: عبد الواحد</div>
+  </div>
+</body>
+</html>`;
+  return htmlResponse(html, 200);
+}
+
+function renderLiveStatementHtml(payload: NonNullable<Awaited<ReturnType<typeof buildLiveStatementPayload>>>): string {
+  const balanceCards = payload.balances.length === 0
+    ? `<div class="bal-card"><div class="bal-curr">لا توجد أرصدة حالياً</div><div class="bal-val">0.00</div></div>`
+    : payload.balances
+        .map(
+          (b) => `<div class="bal-card">
+            <div class="bal-top">
+              <span class="bal-curr">${escapeHtml(b.currency_code)}</span>
+              <span class="bal-status ${b.net_balance_minor > 0 ? "due" : "clear"}">${escapeHtml(b.status_label)}</span>
+            </div>
+            <div class="bal-val">${escapeHtml(b.net_balance_formatted)}</div>
+            <div class="bal-sub">الديون: ${escapeHtml(b.total_debt_formatted)} &bull; المدفوعات: ${escapeHtml(b.total_payment_formatted)}</div>
+          </div>`
+        )
+        .join("");
+
+  const txRows = payload.rows.length === 0
+    ? `<tr><td colspan="5" class="empty">لا توجد حركات مسجلة لهذا العميل حتى الآن.</td></tr>`
+    : payload.rows
+        .map(
+          (r) => `<tr>
+            <td><span class="tag ${r.tx_kind === "DEBT" ? "debt" : "pay"}">${escapeHtml(r.kind_label)}</span></td>
+            <td class="num">${escapeHtml(r.amount_formatted)}</td>
+            <td class="num bold">${escapeHtml(r.running_formatted)}</td>
+            <td>${escapeHtml(r.description || "—")}${r.receipt_number ? ` <span class="rc">(${escapeHtml(r.receipt_number)})</span>` : ""}</td>
+            <td class="date">${escapeHtml(r.date_formatted)}</td>
+          </tr>`
+        )
+        .join("");
+
+  return `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>كشف حساب مباشر — ${escapeHtml(payload.customer_name)}</title>
+<style>
+  :root { --bg:#F7FAF8; --card:#FFFFFF; --brand:#059669; --brand-deep:#0B6E4F; --ink:#0F1E17; --muted:#566A60; --line:#E1ECE6; --debt:#C22B2B; --pay:#059669; }
+  * { box-sizing:border-box; }
+  body { font-family: system-ui, -apple-system, Tahoma, Arial, sans-serif; background:var(--bg); color:var(--ink); margin:0; padding:16px; line-height:1.5; }
+  .wrap { max-width:920px; margin:0 auto; }
+  .header { background:linear-gradient(135deg, #059669, #0B6E4F); color:#fff; border-radius:20px; padding:22px; box-shadow:0 12px 28px rgba(5,150,105,0.16); }
+  .brand-row { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+  .store { font-size:21px; font-weight:800; }
+  .live-pill { background:rgba(255,255,255,0.16); border:1px solid rgba(255,255,255,0.28); border-radius:999px; padding:5px 12px; font-size:12px; display:inline-flex; align-items:center; gap:6px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#A7F3D0; display:inline-block; }
+  .meta { margin-top:10px; font-size:13px; opacity:0.95; display:flex; flex-wrap:wrap; gap:16px; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center; margin:14px 0; }
+  .btn { border:1px solid var(--line); background:#fff; color:var(--brand-deep); padding:9px 15px; border-radius:12px; font-weight:700; font-size:13px; cursor:pointer; }
+  .btn.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+  .balances { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:16px; }
+  .bal-card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px; }
+  .bal-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+  .bal-curr { font-weight:800; font-size:14px; color:var(--brand-deep); }
+  .bal-status { font-size:11px; padding:3px 9px; border-radius:99px; font-weight:700; }
+  .bal-status.due { background:#FDECEC; color:var(--debt); }
+  .bal-status.clear { background:#E6F7F0; color:var(--pay); }
+  .bal-val { font-size:22px; font-weight:800; margin:4px 0; direction:ltr; text-align:right; }
+  .bal-sub { font-size:12px; color:var(--muted); }
+  .table-card { background:var(--card); border:1px solid var(--line); border-radius:18px; overflow:hidden; }
+  .table-scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { background:#EEF7F2; color:var(--brand-deep); padding:12px 10px; text-align:right; font-weight:800; white-space:nowrap; }
+  td { padding:11px 10px; border-top:1px solid var(--line); vertical-align:top; }
+  td.num { direction:ltr; text-align:right; white-space:nowrap; }
+  td.bold { font-weight:800; }
+  td.date { font-size:12px; color:var(--muted); white-space:nowrap; }
+  td.empty { text-align:center; padding:26px; color:var(--muted); }
+  .tag { display:inline-block; padding:3px 9px; border-radius:8px; font-size:11px; font-weight:700; white-space:nowrap; }
+  .tag.debt { background:#FDECEC; color:var(--debt); }
+  .tag.pay { background:#E6F7F0; color:var(--pay); }
+  .rc { color:var(--muted); font-size:11px; }
+  .foot { margin-top:14px; font-size:12px; color:var(--muted); text-align:center; }
+  @media print {
+    body { background:#fff; padding:0; }
+    .no-print { display:none !important; }
+    .header { box-shadow:none; -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="brand-row">
+      <div class="store">${escapeHtml(payload.store_name)}</div>
+      <div class="live-pill"><span class="dot"></span><span>كشف حساب مباشر (للقراءة فقط)</span></div>
+    </div>
+    <div class="meta">
+      <div>العميل: <strong id="customer-name">${escapeHtml(payload.customer_name)}</strong></div>
+      ${payload.customer_phone ? `<div>جوال العميل: ${escapeHtml(payload.customer_phone)}</div>` : ""}
+      ${payload.store_phone ? `<div>هاتف المتجر: ${escapeHtml(payload.store_phone)}</div>` : ""}
+      <div>آخر تحديث: <span id="last-updated">${escapeHtml(payload.generated_at_formatted)}</span></div>
+    </div>
+  </div>
+  <div class="toolbar no-print">
+    <div style="font-size:12px;color:#566A60;">يتم تحديث الحركات والأرصدة تلقائياً كل 20 ثانية عند توفر الاتصال.</div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn primary" id="refresh-btn">تحديث الكشف الآن</button>
+      <button type="button" class="btn" onclick="window.print()">طباعة / حفظ PDF</button>
+    </div>
+  </div>
+  <div class="balances" id="balances-container">${balanceCards}</div>
+  <div class="table-card">
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>النوع</th><th>المبلغ</th><th>الرصيد التراكمي</th><th>البيان</th><th>التاريخ</th></tr>
+        </thead>
+        <tbody id="tx-tbody">${txRows}</tbody>
+      </table>
+    </div>
+  </div>
+  <div class="foot">مستند رسمي صادر من ذِمَم | DHIMAM &bull; المطور: عبد الواحد &bull; رابط قراءة فقط مخصص لهذا الحساب</div>
+</div>
+<script>
+(function() {
+  var balancesEl = document.getElementById("balances-container");
+  var tbodyEl = document.getElementById("tx-tbody");
+  var updatedEl = document.getElementById("last-updated");
+  var refreshBtn = document.getElementById("refresh-btn");
+  var lastDataStamp = ${JSON.stringify(payload.last_data_updated_at)};
+  function createEl(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+  function renderData(data) {
+    if (!data || !Array.isArray(data.balances) || !Array.isArray(data.rows)) return;
+    if (updatedEl && data.generated_at_formatted) updatedEl.textContent = data.generated_at_formatted;
+    if (data.last_data_updated_at) lastDataStamp = data.last_data_updated_at;
+    while (balancesEl.firstChild) balancesEl.removeChild(balancesEl.firstChild);
+    if (data.balances.length === 0) {
+      var emptyCard = createEl("div", "bal-card");
+      emptyCard.appendChild(createEl("div", "bal-curr", "لا توجد أرصدة حالياً"));
+      emptyCard.appendChild(createEl("div", "bal-val", "0.00"));
+      balancesEl.appendChild(emptyCard);
+    } else {
+      data.balances.forEach(function(b) {
+        var card = createEl("div", "bal-card");
+        var top = createEl("div", "bal-top");
+        top.appendChild(createEl("span", "bal-curr", b.currency_code));
+        top.appendChild(createEl("span", "bal-status " + (b.net_balance_minor > 0 ? "due" : "clear"), b.status_label));
+        card.appendChild(top);
+        card.appendChild(createEl("div", "bal-val", b.net_balance_formatted));
+        card.appendChild(createEl("div", "bal-sub", "الديون: " + b.total_debt_formatted + " • المدفوعات: " + b.total_payment_formatted));
+        balancesEl.appendChild(card);
+      });
+    }
+    while (tbodyEl.firstChild) tbodyEl.removeChild(tbodyEl.firstChild);
+    if (data.rows.length === 0) {
+      var trEmpty = document.createElement("tr");
+      var tdEmpty = createEl("td", "empty", "لا توجد حركات مسجلة لهذا العميل حتى الآن.");
+      tdEmpty.colSpan = 5;
+      trEmpty.appendChild(tdEmpty);
+      tbodyEl.appendChild(trEmpty);
+    } else {
+      data.rows.forEach(function(r) {
+        var tr = document.createElement("tr");
+        var tdKind = document.createElement("td");
+        tdKind.appendChild(createEl("span", "tag " + (r.tx_kind === "DEBT" ? "debt" : "pay"), r.kind_label));
+        tr.appendChild(tdKind);
+        tr.appendChild(createEl("td", "num", r.amount_formatted));
+        tr.appendChild(createEl("td", "num bold", r.running_formatted));
+        var tdDesc = createEl("td", "", r.description || "—");
+        if (r.receipt_number) tdDesc.appendChild(createEl("span", "rc", " (" + r.receipt_number + ")"));
+        tr.appendChild(tdDesc);
+        tr.appendChild(createEl("td", "date", r.date_formatted));
+        tbodyEl.appendChild(tr);
+      });
+    }
+  }
+  async function pollNow(manual) {
+    try {
+      var url = new URL(window.location.href);
+      url.searchParams.set("format", "json");
+      var res = await fetch(url.toString(), { cache: "no-store" });
+      if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+        window.location.reload();
+        return;
+      }
+      if (!res.ok) return;
+      var data = await res.json();
+      if (manual || data.last_data_updated_at !== lastDataStamp) renderData(data);
+      else if (updatedEl && data.generated_at_formatted) updatedEl.textContent = data.generated_at_formatted;
+    } catch (_) {}
+  }
+  if (refreshBtn) refreshBtn.addEventListener("click", function() { pollNow(true); });
+  setInterval(function() { if (!document.hidden && navigator.onLine) pollNow(false); }, 20000);
+})();
+</script>
+</body>
+</html>`;
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
+
+  const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+  const serviceRoleKey = Deno.env.get("SERVICE_ROLE_KEY") ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+  const encSecret = Deno.env.get("STATEMENT_SHARE_ENCRYPTION_KEY") ?? serviceRoleKey;
+
+  if (!supabaseUrl || !serviceRoleKey) {
+    if (req.method === "GET") return renderInactivePage("خطأ في إعداد الخادم", "خدمة مشاركة الكشوف غير مهيأة حالياً.", 500);
+    return jsonResponse({ error: "SERVER_SECRET_MISSING_SERVICE_ROLE_KEY" }, 500);
+  }
+
+  const adminClient = createClient(supabaseUrl, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  try {
+    const url = new URL(req.url);
+    const queryRawToken = String(url.searchParams.get("token") ?? "").trim();
+
+    // PUBLIC PIN VERIFICATION (POST ?token=... with form or JSON)
+    if (req.method === "POST" && queryRawToken.length >= 16 && !req.headers.get("Authorization")) {
+      const contentType = req.headers.get("content-type") ?? "";
+      const wantsJson = contentType.includes("application/json") || url.searchParams.get("format") === "json";
+      let submittedPin = "";
+      if (contentType.includes("application/json")) {
+        const j = await req.json();
+        submittedPin = String(j.pin ?? "").trim();
+      } else {
+        const form = await req.formData();
+        submittedPin = String(form.get("pin") ?? "").trim();
+      }
+
+      const tokenHash = await sha256Hex(queryRawToken);
+      const { data: linkRow } = await adminClient
+        .from("customer_statement_share_links")
+        .select("*")
+        .eq("token_hash", tokenHash)
+        .maybeSingle();
+
+      if (!linkRow || linkRow.status !== "ACTIVE" || isExpired(linkRow.expires_at)) {
+        return wantsJson
+          ? jsonResponse({ error: "LINK_UNAVAILABLE" }, 410)
+          : renderInactivePage("الرابط غير متاح", "انتهت صلاحية هذا الرابط أو تم إيقافه من قِبل المتجر.", 410);
+      }
+
+      const rateKey = `pin:${linkRow.id}`;
+      const { data: rateRow } = await adminClient
+        .from("statement_share_rate_limits")
+        .select("*")
+        .eq("rate_key", rateKey)
+        .maybeSingle();
+
+      if (rateRow?.locked_until && new Date(rateRow.locked_until).getTime() > Date.now()) {
+        return wantsJson
+          ? jsonResponse({ error: "PIN_LOCKED" }, 429)
+          : renderPinChallengePage(queryRawToken, "تم تقييد التحقق مؤقتاً لكثرة المحاولات الخاطئة. حاول لاحقاً.");
+      }
+
+      const storedPinHash = String(linkRow.pin_hash ?? "");
+      const pinSalt = String(linkRow.pin_salt ?? "");
+      let pinMatches = false;
+      if (storedPinHash.startsWith("sha256:")) {
+        const candidateSha = `sha256:${await sha256Hex(`${pinSalt}:${submittedPin}`)}`;
+        pinMatches = constantTimeEqual(candidateSha, storedPinHash);
+      } else if (storedPinHash.length > 0) {
+        const { hashHex } = await hashPinWithSalt(submittedPin, pinSalt);
+        pinMatches = constantTimeEqual(hashHex, storedPinHash);
+      }
+      if (!pinMatches) {
+        const nextCount = (rateRow?.locked_until && new Date(rateRow.locked_until).getTime() <= Date.now())
+          ? 1
+          : Number(rateRow?.failed_count ?? 0) + 1;
+        const lockedUntil = nextCount >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
+        await adminClient.from("statement_share_rate_limits").upsert({
+          rate_key: rateKey,
+          failed_count: nextCount,
+          locked_until: lockedUntil,
+          last_attempt_at: new Date().toISOString(),
+        });
+        return wantsJson
+          ? jsonResponse({ error: "WRONG_PIN" }, 401)
+          : renderPinChallengePage(queryRawToken, "رمز PIN غير صحيح.");
+      }
+
+      await adminClient.from("statement_share_rate_limits").delete().eq("rate_key", rateKey);
+      const cookieToken = await signPinUnlockCookie(String(linkRow.id), tokenHash, encSecret);
+      if (wantsJson) return jsonResponse({ ok: true, unlock: cookieToken }, 200);
+      return new Response(null, {
+        status: 303,
+        headers: {
+          Location: url.toString(),
+          "Set-Cookie": `dhimam_share_pin=${encodeURIComponent(cookieToken)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=1800`,
+        },
+      });
+    }
+
+    // PUBLIC READ-ONLY VIEW OR POLLING SNAPSHOT (GET ?token=... [&format=json])
+    if (req.method === "GET") {
+      const format = String(url.searchParams.get("format") ?? "html").toLowerCase();
+
+      // If a separate viewer site is configured, send browsers there (Supabase serves HTML as text/plain).
+      const viewerUrl = (Deno.env.get("STATEMENT_VIEWER_URL") ?? "").trim();
+      if (format !== "json" && viewerUrl) {
+        const dest = queryRawToken ? `${viewerUrl}#t=${encodeURIComponent(queryRawToken)}` : viewerUrl;
+        return new Response(null, {
+          status: 302,
+          headers: { Location: dest, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+        });
+      }
+
+      if (!queryRawToken || queryRawToken.length < 16) {
+        return format === "json"
+          ? jsonResponse({ error: "INVALID_TOKEN" }, 404)
+          : renderInactivePage("رابط غير صالح", "يرجى التأكد من صحة رابط كشف الحساب المشارك معك.", 404);
+      }
+
+      const tokenHash = await sha256Hex(queryRawToken);
+      const { data: linkRow, error: linkErr } = await adminClient
+        .from("customer_statement_share_links")
+        .select("*")
+        .eq("token_hash", tokenHash)
+        .maybeSingle();
+
+      if (linkErr || !linkRow) {
+        return format === "json"
+          ? jsonResponse({ error: "LINK_NOT_FOUND" }, 404)
+          : renderInactivePage("رابط غير موجود", "انتهت صلاحية هذا الرابط أو تم استبداله برابط أحدث.", 404);
+      }
+
+      if (linkRow.status !== "ACTIVE") {
+        return format === "json"
+          ? jsonResponse({ error: "LINK_DISABLED" }, 403)
+          : renderInactivePage("تم تعطيل الرابط", "قام صاحب المتجر بإيقاف مشاركة كشف الحساب لهذا الرابط.", 403);
+      }
+
+      if (isExpired(linkRow.expires_at)) {
+        return format === "json"
+          ? jsonResponse({ error: "LINK_EXPIRED" }, 410)
+          : renderInactivePage("انتهت صلاحية الرابط", "انتهت مدة الصلاحية المحددة لهذا الرابط.", 410);
+      }
+
+      if (linkRow.pin_enabled && linkRow.pin_hash) {
+        const cookieVal = req.headers.get("x-share-unlock") || parseCookie(req, "dhimam_share_pin");
+        const pinOk = cookieVal
+          ? await verifyPinUnlockCookie(cookieVal, String(linkRow.id), tokenHash, encSecret)
+          : false;
+        if (!pinOk) {
+          return format === "json"
+            ? jsonResponse({ error: "PIN_REQUIRED" }, 401)
+            : renderPinChallengePage(queryRawToken);
+        }
+      }
+
+      const payload = await buildLiveStatementPayload(adminClient, linkRow);
+      if (!payload) {
+        return format === "json"
+          ? jsonResponse({ error: "CUSTOMER_UNAVAILABLE" }, 410)
+          : renderInactivePage("الحساب غير متاح", "لا يمكن عرض كشف الحساب لأن حساب العميل مؤرشف أو مدمج.", 410);
+      }
+
+      if (format === "json") {
+        if (url.searchParams.get("open") === "1") {
+          await adminClient
+            .from("customer_statement_share_links")
+            .update({
+              last_opened_at: new Date().toISOString(),
+              open_count: Number(linkRow.open_count ?? 0) + 1,
+            })
+            .eq("id", linkRow.id);
+        }
+        return jsonResponse(payload, 200);
+      }
+
+      await adminClient
+        .from("customer_statement_share_links")
+        .update({
+          last_opened_at: new Date().toISOString(),
+          open_count: Number(linkRow.open_count ?? 0) + 1,
+        })
+        .eq("id", linkRow.id);
+
+      return htmlResponse(renderLiveStatementHtml(payload), 200);
+    }
+
+    // OWNER LINK MANAGEMENT API (POST with Owner JWT)
+    if (req.method === "POST") {
+      const authHeader = req.headers.get("Authorization") ?? "";
+      const jwt = authHeader.replace(/^Bearer\s+/i, "").trim();
+      if (!jwt) return jsonResponse({ error: "UNAUTHORIZED" }, 401);
+
+      const { data: callerAuth, error: callerErr } = await adminClient.auth.getUser(jwt);
+      if (callerErr || !callerAuth.user) return jsonResponse({ error: "UNAUTHORIZED" }, 401);
+
+      const { data: biz } = await adminClient
+        .from("businesses")
+        .select("id, owner_user_id")
+        .eq("owner_user_id", callerAuth.user.id)
+        .maybeSingle();
+      if (!biz) return jsonResponse({ error: "BUSINESS_NOT_FOUND" }, 403);
+
+      const body = await req.json();
+      const action = String(body.action || "GET_STATUS").toUpperCase();
+
+      const formatStatusResponse = async (row: Record<string, unknown> | null, cid: string) => {
+        if (!row) {
+          return {
+            exists: false,
+            customer_id: cid,
+            status: "NONE",
+            share_url: null,
+            expires_at: null,
+            pin_enabled: false,
+            created_at: null,
+            revoked_at: null,
+            last_opened_at: null,
+            open_count: 0,
+            last_data_updated_at: null,
+          };
+        }
+        const rawTok = await decryptToken(String(row.token_ciphertext ?? ""), encSecret);
+        const shareUrl = rawTok ? buildPublicShareUrl(req.url, supabaseUrl, rawTok) : null;
+        return {
+          exists: true,
+          customer_id: String(row.customer_id),
+          status: isExpired(row.expires_at) && row.status === "ACTIVE" ? "EXPIRED" : String(row.status),
+          share_url: shareUrl,
+          expires_at: row.expires_at ?? null,
+          pin_enabled: Boolean(row.pin_enabled),
+          created_at: row.created_at,
+          revoked_at: row.revoked_at,
+          last_opened_at: row.last_opened_at,
+          open_count: Number(row.open_count ?? 0),
+          last_data_updated_at: row.last_data_updated_at,
+        };
+      };
+
+      if (action === "LIST_ALL") {
+        const { data: rows } = await adminClient
+          .from("customer_statement_share_links")
+          .select("*")
+          .eq("business_id", biz.id)
+          .order("updated_at", { ascending: false });
+        const items = await Promise.all((rows ?? []).map((r) => formatStatusResponse(r, String(r.customer_id))));
+        return jsonResponse({ links: items }, 200);
+      }
+
+      const customerId = String(body.customer_id || "").trim();
+      if (!customerId) return jsonResponse({ error: "CUSTOMER_ID_REQUIRED" }, 400);
+
+      const { data: customer } = await adminClient
+        .from("customers")
+        .select("id, business_id, is_archived, merged_into_customer_id")
+        .eq("id", customerId)
+        .eq("business_id", biz.id)
+        .maybeSingle();
+      if (!customer) return jsonResponse({ error: "CUSTOMER_NOT_OWNED" }, 403);
+
+      const { data: existing } = await adminClient
+        .from("customer_statement_share_links")
+        .select("*")
+        .eq("business_id", biz.id)
+        .eq("customer_id", customerId)
+        .maybeSingle();
+
+      if (action === "GET_STATUS") {
+        return jsonResponse(await formatStatusResponse(existing, customerId), 200);
+      }
+
+      if ((customer.is_archived || customer.merged_into_customer_id) && action !== "DISABLE") {
+        return jsonResponse({ error: "CANNOT_SHARE_ARCHIVED_OR_MERGED_CUSTOMER" }, 400);
+      }
+
+      if (action === "DISABLE") {
+        if (!existing) return jsonResponse(await formatStatusResponse(null, customerId), 200);
+        const { data: updated, error: updErr } = await adminClient
+          .from("customer_statement_share_links")
+          .update({ status: "REVOKED", revoked_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+          .eq("id", existing.id)
+          .select()
+          .single();
+        if (updErr) return jsonResponse({ error: updErr.message }, 400);
+        return jsonResponse(await formatStatusResponse(updated, customerId), 200);
+      }
+
+      // Optional expiry & PIN settings
+      const clearExpiry = Boolean(body.clear_expiry);
+      const daysVal = typeof body.expires_in_days === "number"
+        ? body.expires_in_days
+        : typeof body.expires_in_days === "string" && /^\d+$/.test(body.expires_in_days.trim())
+          ? Number(body.expires_in_days.trim())
+          : null;
+      const expiresAtVal = clearExpiry || body.expires_at === null
+        ? null
+        : daysVal && daysVal > 0
+          ? new Date(Date.now() + daysVal * 86400 * 1000).toISOString()
+          : typeof body.expires_at === "string" && body.expires_at.trim().length > 0
+            ? new Date(body.expires_at).toISOString()
+            : undefined;
+      const rawPin = typeof body.pin_code === "string"
+        ? body.pin_code.trim()
+        : typeof body.pin === "string"
+          ? body.pin.trim()
+          : "";
+      const clearPin = Boolean(body.clear_pin);
+
+      const securityPatch: Record<string, unknown> = {};
+      if (expiresAtVal !== undefined) securityPatch.expires_at = expiresAtVal;
+      if (clearPin) {
+        securityPatch.pin_enabled = false;
+        securityPatch.pin_hash = null;
+        securityPatch.pin_salt = null;
+      } else if (rawPin.length > 0) {
+        if (!/^\d{4,8}$/.test(rawPin)) {
+          return jsonResponse({ error: "INVALID_PIN_FORMAT" }, 400);
+        }
+        const hashed = await hashPinWithSalt(rawPin);
+        securityPatch.pin_enabled = true;
+        securityPatch.pin_hash = hashed.hashHex;
+        securityPatch.pin_salt = hashed.saltHex;
+      }
+
+      if (action === "CREATE_OR_ENABLE" || action === "UPDATE_SECURITY") {
+        if (existing) {
+          const existingPlain = await decryptToken(String(existing.token_ciphertext ?? ""), encSecret);
+          const tokenUpgradePatch: Record<string, unknown> = {};
+          if (!existingPlain) {
+            const upgradedToken = generateSecureToken();
+            tokenUpgradePatch.token_hash = await sha256Hex(upgradedToken);
+            tokenUpgradePatch.token_ciphertext = await encryptToken(upgradedToken, encSecret);
+          }
+          const { data: updated, error: updErr } = await adminClient
+            .from("customer_statement_share_links")
+            .update({
+              status: "ACTIVE",
+              revoked_at: null,
+              updated_at: new Date().toISOString(),
+              ...tokenUpgradePatch,
+              ...securityPatch,
+            })
+            .eq("id", existing.id)
+            .select()
+            .single();
+          if (updErr) return jsonResponse({ error: updErr.message }, 400);
+          return jsonResponse(await formatStatusResponse(updated, customerId), 200);
+        }
+
+        const rawToken = generateSecureToken();
+        const tokenHash = await sha256Hex(rawToken);
+        const tokenCipher = await encryptToken(rawToken, encSecret);
+
+        const { data: inserted, error: insErr } = await adminClient
+          .from("customer_statement_share_links")
+          .insert({
+            business_id: biz.id,
+            customer_id: customerId,
+            token_hash: tokenHash,
+            token_ciphertext: tokenCipher,
+            status: "ACTIVE",
+            created_by: callerAuth.user.id,
+            ...securityPatch,
+          })
+          .select()
+          .single();
+        if (insErr) return jsonResponse({ error: insErr.message }, 400);
+        return jsonResponse(await formatStatusResponse(inserted, customerId), 200);
+      }
+
+      if (action === "REGENERATE") {
+        const rawToken = generateSecureToken();
+        const tokenHash = await sha256Hex(rawToken);
+        const tokenCipher = await encryptToken(rawToken, encSecret);
+
+        if (existing) {
+          const { data: updated, error: updErr } = await adminClient
+            .from("customer_statement_share_links")
+            .update({
+              token_hash: tokenHash,
+              token_ciphertext: tokenCipher,
+              status: "ACTIVE",
+              revoked_at: null,
+              updated_at: new Date().toISOString(),
+              ...securityPatch,
+            })
+            .eq("id", existing.id)
+            .select()
+            .single();
+          if (updErr) return jsonResponse({ error: updErr.message }, 400);
+          return jsonResponse(await formatStatusResponse(updated, customerId), 200);
+        }
+
+        const { data: inserted, error: insErr } = await adminClient
+          .from("customer_statement_share_links")
+          .insert({
+            business_id: biz.id,
+            customer_id: customerId,
+            token_hash: tokenHash,
+            token_ciphertext: tokenCipher,
+            status: "ACTIVE",
+            created_by: callerAuth.user.id,
+            ...securityPatch,
+          })
+          .select()
+          .single();
+        if (insErr) return jsonResponse({ error: insErr.message }, 400);
+        return jsonResponse(await formatStatusResponse(inserted, customerId), 200);
+      }
+
+      return jsonResponse({ error: "UNKNOWN_ACTION" }, 400);
+    }
+
+    return jsonResponse({ error: "METHOD_NOT_ALLOWED" }, 405);
+  } catch (err) {
+    if (req.method === "GET") return renderInactivePage("خطأ غير متوقع", "تعذر تحميل كشف الحساب حالياً. حاول لاحقاً.", 500);
+    return jsonResponse({ error: String(err) }, 500);
+  }
+});
