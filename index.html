@@ -1,274 +1,317 @@
-// Supabase Deno Edge Function: customer-statement-share
-// - POST (Owner JWT required): LIST_ALL | GET_STATUS | CREATE_OR_ENABLE | DISABLE | REGENERATE | UPDATE_SECURITY
-// - GET ?token=<raw> [&format=json]: Public read-only live HTML statement (optional PIN gate & expiry)
-// - POST ?token=<raw> (public PIN verify): validates PIN with rate-limiting & sets short-lived signed cookie.
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://pftuswibmovrxfnyfmxg.supabase.co; img-src data:; base-uri 'none'; form-action 'none'">
+<title>كشف حساب — ذِمَم | DHIMAM</title>
+<style>
+  :root { --bg:#F4F8F6; --card:#FFFFFF; --brand:#059669; --brand-deep:#0B6E4F; --ink:#0F1E17; --muted:#566A60; --line:#E1ECE6; --debt:#C22B2B; --pay:#059669; }
+  * { box-sizing:border-box; }
+  html { -webkit-text-size-adjust:100%; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--ink); line-height:1.55;
+         font-family: "Segoe UI", system-ui, -apple-system, Tahoma, Arial, sans-serif; }
+  .wrap { max-width:920px; margin:0 auto; }
+  .center { min-height:calc(100vh - 32px); display:flex; align-items:center; justify-content:center; }
+  .msg-card { width:100%; max-width:440px; background:var(--card); border:1px solid var(--line); border-radius:22px; padding:28px; text-align:center; box-shadow:0 14px 32px rgba(5,150,105,.10); }
+  .msg-card h1 { margin:0 0 8px; font-size:20px; color:var(--brand-deep); }
+  .msg-card p { margin:0 0 18px; color:var(--muted); font-size:14px; line-height:1.7; }
+  .badge { display:inline-block; padding:6px 14px; border-radius:99px; font-size:12px; font-weight:700; margin-bottom:14px; }
+  .badge.ok { background:#E6F7F0; color:var(--brand); }
+  .badge.bad { background:#FCE8E6; color:#B3261E; }
+  .err { background:#FDECEC; color:#B3261E; border-radius:10px; padding:10px; font-size:13px; margin-bottom:12px; }
+  input { width:100%; padding:13px 16px; border:1.5px solid #CFE0D7; border-radius:12px; font-size:20px; text-align:center; letter-spacing:5px; margin-bottom:12px; background:#fff; color:var(--ink); }
+  .btn { border:1px solid var(--line); background:#fff; color:var(--brand-deep); padding:10px 16px; border-radius:12px; font-weight:700; font-size:13px; cursor:pointer; font-family:inherit; }
+  .btn.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+  .btn.wide { width:100%; padding:13px; font-size:15px; }
+  .btn:disabled { opacity:.6; cursor:wait; }
+  .foot { margin-top:16px; font-size:12px; color:var(--muted); text-align:center; }
 
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+  .header { background:linear-gradient(135deg,#059669,#0B6E4F); color:#fff; border-radius:22px; padding:22px; box-shadow:0 12px 28px rgba(5,150,105,.18); }
+  .brand-row { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+  .store { font-size:22px; font-weight:800; }
+  .live-pill { background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.28); border-radius:999px; padding:5px 12px; font-size:12px; display:inline-flex; align-items:center; gap:6px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#A7F3D0; display:inline-block; }
+  .meta { margin-top:12px; font-size:13px; opacity:.96; display:flex; flex-wrap:wrap; gap:6px 18px; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center; margin:14px 0; }
+  .toolbar .note { font-size:12px; color:var(--muted); }
+  .balances { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:12px; margin-bottom:16px; }
+  .bal-card { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:16px; }
+  .bal-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+  .bal-curr { font-weight:800; font-size:14px; color:var(--brand-deep); }
+  .bal-status { font-size:11px; padding:3px 9px; border-radius:99px; font-weight:700; }
+  .bal-status.due { background:#FDECEC; color:var(--debt); }
+  .bal-status.clear { background:#E6F7F0; color:var(--pay); }
+  .bal-val { font-size:24px; font-weight:800; margin:4px 0; direction:ltr; text-align:right; }
+  .bal-sub { font-size:12px; color:var(--muted); }
+  .table-card { background:var(--card); border:1px solid var(--line); border-radius:18px; overflow:hidden; }
+  .table-scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { background:#EEF7F2; color:var(--brand-deep); padding:12px 10px; text-align:right; font-weight:800; white-space:nowrap; }
+  td { padding:11px 10px; border-top:1px solid var(--line); vertical-align:top; }
+  td.num { direction:ltr; text-align:right; white-space:nowrap; }
+  td.bold { font-weight:800; }
+  td.date { font-size:12px; color:var(--muted); white-space:nowrap; }
+  td.empty { text-align:center; padding:26px; color:var(--muted); }
+  .tag { display:inline-block; padding:3px 9px; border-radius:8px; font-size:11px; font-weight:700; white-space:nowrap; }
+  .tag.debt { background:#FDECEC; color:var(--debt); }
+  .tag.pay { background:#E6F7F0; color:var(--pay); }
+  .rc { color:var(--muted); font-size:11px; }
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-share-unlock",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-};
-
-function jsonResponse(payload: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: {
-      ...corsHeaders,
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      ...extraHeaders,
-    },
-  });
-}
-
-function htmlResponse(html: string, status = 200, extraHeaders: Record<string, string> = {}) {
-  return new Response(html, {
-    status,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store, max-age=0",
-      "X-Content-Type-Options": "nosniff",
-      "X-Frame-Options": "DENY",
-      "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy":
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:;",
-      ...extraHeaders,
-    },
-  });
-}
-
-function escapeHtml(raw: unknown): string {
-  return String(raw ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function base64UrlToBytes(str: string): Uint8Array {
-  const b64 = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
-  const bin = atob(b64);
-  const arr = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-  return arr;
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return bytesToHex(new Uint8Array(digest));
-}
-
-async function hashPinWithSalt(pin: string, saltHex?: string): Promise<{ hashHex: string; saltHex: string }> {
-  const resolvedSalt = saltHex ?? bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(pin),
-    { name: "PBKDF2" },
-    false,
-    ["deriveBits"]
-  );
-  const derived = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      salt: new TextEncoder().encode(resolvedSalt),
-      iterations: 65536,
-      hash: "SHA-256",
-    },
-    keyMaterial,
-    256
-  );
-  return { hashHex: bytesToHex(new Uint8Array(derived)), saltHex: resolvedSalt };
-}
-
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-async function deriveAesKey(secretSeed: string): Promise<CryptoKey> {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secretSeed));
-  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-}
-
-async function encryptToken(rawToken: string, secretSeed: string): Promise<string> {
-  const key = await deriveAesKey(secretSeed);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    new TextEncoder().encode(rawToken)
-  );
-  return `${bytesToBase64Url(iv)}.${bytesToBase64Url(new Uint8Array(encrypted))}`;
-}
-
-async function decryptToken(ciphertext: string, secretSeed: string): Promise<string> {
-  const parts = String(ciphertext || "").split(".");
-  if (parts.length !== 2) return "";
-  try {
-    const key = await deriveAesKey(secretSeed);
-    const iv = base64UrlToBytes(parts[0]);
-    const data = base64UrlToBytes(parts[1]);
-    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
-    return new TextDecoder().decode(plain);
-  } catch {
-    return "";
+  @media (max-width:640px) {
+    body { padding:12px; }
+    table, tbody, tr, td { display:block; }
+    thead { display:none; }
+    tr { border-top:1px solid var(--line); padding:10px 12px; }
+    tr:first-child { border-top:0; }
+    td { border:0; padding:4px 0; display:flex; justify-content:space-between; align-items:flex-start; gap:14px; text-align:left; }
+    td::before { content:attr(data-label); color:var(--muted); font-weight:700; font-size:12px; flex-shrink:0; }
+    td.num, td.date { white-space:normal; }
+    td.empty { display:block; text-align:center; }
+    td.empty::before { content:none; }
   }
-}
-
-async function signPinUnlockCookie(linkId: string, tokenHash: string, secret: string): Promise<string> {
-  const exp = Math.floor(Date.now() / 1000) + 1800; // 30 minutes
-  const payload = `${linkId}:${tokenHash.slice(0, 16)}:${exp}`;
-  const mac = await sha256Hex(`${payload}:${secret}`);
-  return `${payload}:${mac}`;
-}
-
-async function verifyPinUnlockCookie(cookieVal: string, linkId: string, tokenHash: string, secret: string): Promise<boolean> {
-  const parts = cookieVal.split(":");
-  if (parts.length !== 4) return false;
-  const [cLinkId, cTokPrefix, cExpStr, cMac] = parts;
-  if (cLinkId !== linkId || cTokPrefix !== tokenHash.slice(0, 16)) return false;
-  const exp = Number(cExpStr);
-  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
-  const expectedMac = await sha256Hex(`${cLinkId}:${cTokPrefix}:${cExpStr}:${secret}`);
-  return constantTimeEqual(cMac, expectedMac);
-}
-
-function parseCookie(req: Request, name: string): string {
-  const raw = req.headers.get("cookie") ?? "";
-  for (const part of raw.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return decodeURIComponent(rest.join("="));
+  @media print {
+    body { background:#fff; padding:0; }
+    .no-print { display:none !important; }
+    .header { box-shadow:none; -webkit-print-color-adjust:exact; print-color-adjust:exact; }
   }
-  return "";
-}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  "use strict";
 
-function generateSecureToken(): string {
-  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-}
+  var API_BASE = "https://pftuswibmovrxfnyfmxg.supabase.co/functions/v1/customer-statement-share";
+  var POLL_MS = 20000;
 
-function isExpired(expiresAt: unknown): boolean {
-  if (!expiresAt) return false;
-  const ms = new Date(String(expiresAt)).getTime();
-  return Number.isFinite(ms) && ms <= Date.now();
-}
+  var app = document.getElementById("app");
+  var token = readToken();
+  var unlock = "";
+  try { unlock = sessionStorage.getItem("dh_unlock") || ""; } catch (e) {}
+  var timer = null;
+  var ui = null; // references to the statement DOM once built
 
-function formatMinor(minor: number, scale: number, currencyCode: string): string {
-  const safeScale = Math.max(0, Math.min(4, Number.isFinite(scale) ? scale : 2));
-  const abs = Math.abs(minor);
-  const div = Math.pow(10, safeScale);
-  const val = (abs / div).toLocaleString("en-US", {
-    minimumFractionDigits: safeScale,
-    maximumFractionDigits: safeScale,
-  });
-  const sign = minor < 0 ? "-" : "";
-  return `${sign}${val} ${currencyCode}`;
-}
-
-function formatLiveDate(iso: string | Date, timezone: string, calendarPref: string, hijriOffsetDays: number): string {
-  const d = iso instanceof Date ? iso : new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso ?? "");
-  const tz = timezone && timezone.trim().length > 0 ? timezone.trim() : "Asia/Riyadh";
-  const pref = (calendarPref || "BOTH").toUpperCase();
-  const offset = Math.max(-2, Math.min(2, Number(hijriOffsetDays || 0)));
-
-  let greg = "";
-  try {
-    greg = new Intl.DateTimeFormat("ar-SA-u-nu-latn", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(d);
-  } catch {
-    greg = d.toISOString().slice(0, 16).replace("T", " ");
+  function readToken() {
+    var m = (location.hash || "").match(/[#&]t=([^&]+)/);
+    if (m) { try { return decodeURIComponent(m[1]).trim(); } catch (e) {} }
+    var q = new URLSearchParams(location.search).get("token");
+    return q ? q.trim() : "";
   }
 
-  let hijri = "";
-  try {
-    const shifted = new Date(d.getTime() + offset * 86400 * 1000);
-    hijri = new Intl.DateTimeFormat("ar-SA-u-ca-islamic-umalqura-nu-latn", {
-      timeZone: tz,
-      day: "numeric",
-      month: "long",
-      year: "numeric",
-    }).format(shifted);
-  } catch {
-    hijri = "";
+  function h(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+  function clearApp() { while (app.firstChild) app.removeChild(app.firstChild); ui = null; }
+  function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
+  function footer() { return h("div", "foot", "ذِمَم | DHIMAM \u2022 المطور: عبد الواحد \u2022 رابط قراءة فقط مخصص لهذا الحساب"); }
+
+  function showMessage(title, msg) {
+    stopTimer(); clearApp();
+    var box = h("div", "center");
+    var c = h("div", "msg-card");
+    c.appendChild(h("div", "badge bad", "رابط غير متاح"));
+    c.appendChild(h("h1", "", title));
+    c.appendChild(h("p", "", msg));
+    c.appendChild(footer());
+    box.appendChild(c); app.appendChild(box);
   }
 
-  if (pref === "GREGORIAN" || !hijri) return greg;
-  if (pref === "HIJRI") return hijri;
-  return `${greg} • ${hijri}`;
-}
-
-function buildPublicShareUrl(reqUrl: string, supabaseUrl: string, rawToken: string): string {
-  const cleanSupabase = supabaseUrl.replace(/\/+$/, "");
-  const originBase = cleanSupabase || new URL(reqUrl).origin;
-  return `${originBase}/functions/v1/customer-statement-share?token=${encodeURIComponent(rawToken)}`;
-}
-
-async function buildLiveStatementPayload(adminClient: ReturnType<typeof createClient>, linkRow: Record<string, unknown>) {
-  const businessId = String(linkRow.business_id);
-  const customerId = String(linkRow.customer_id);
-
-  const [{ data: biz }, { data: customer }, { data: txs }, { data: currs }] = await Promise.all([
-    adminClient
-      .from("businesses")
-      .select("*")
-      .eq("id", businessId)
-      .single(),
-    adminClient
-      .from("customers")
-      .select("id, display_name, phone, is_archived, merged_into_customer_id, updated_at")
-      .eq("id", customerId)
-      .eq("business_id", businessId)
-      .single(),
-    adminClient
-      .from("financial_transactions")
-      .select("id, tx_kind, amount_minor, currency_code, minor_scale, description, payment_method, receipt_number, entry_timestamp, updated_at")
-      .eq("business_id", businessId)
-      .eq("customer_id", customerId)
-      .eq("is_deleted", false)
-      .in("tx_kind", ["DEBT", "PAYMENT"])
-      .order("entry_timestamp", { ascending: true })
-      .order("created_at", { ascending: true }),
-    adminClient
-      .from("business_currencies")
-      .select("currency_code, short_symbol, minor_scale")
-      .eq("business_id", businessId)
-      .eq("is_active", true),
-  ]);
-
-  if (!biz || !customer || customer.is_archived || customer.merged_into_customer_id) {
-    return null;
+  function showPin(errText) {
+    stopTimer(); clearApp();
+    var box = h("div", "center");
+    var c = h("form", "msg-card");
+    c.appendChild(h("div", "badge ok", "كشف حساب محمي برمز PIN"));
+    c.appendChild(h("h1", "", "أدخل رمز العرض"));
+    c.appendChild(h("p", "", "هذا الكشف محمي برمز سري يقدمه لك صاحب المتجر للعرض فقط."));
+    if (errText) c.appendChild(h("div", "err", errText));
+    var input = h("input");
+    input.type = "password";
+    input.setAttribute("inputmode", "numeric");
+    input.setAttribute("autocomplete", "off");
+    input.maxLength = 8;
+    input.placeholder = "\u2022\u2022\u2022\u2022";
+    input.required = true;
+    var btn = h("button", "btn primary wide", "فتح كشف الحساب");
+    btn.type = "submit";
+    c.appendChild(input); c.appendChild(btn); c.appendChild(footer());
+    c.addEventListener("submit", function (ev) { ev.preventDefault(); submitPin(input.value.trim(), btn); });
+    box.appendChild(c); app.appendChild(box);
+    setTimeout(function () { input.focus(); }, 60);
   }
 
-  const scaleMap = new Map<string, number>();
-  for (const c of currs ?? []) scaleMap.set(String(c.currency_code).toUpperCase(), Number(c.minor_scale ?? 2));
+  function parse(r) {
+    return r.json().catch(function () { return {}; }).then(function (j) { return { status: r.status, body: j || {} }; });
+  }
 
-  const runningByCurrency = new Map<string, number>();
-  const totalsByCurrency = new Map<string, { debt: number; payment: number; net: number; scale: number }>();
+  function submitPin(pin, btn) {
+    if (!/^\d{4,8}$/.test(pin)) { showPin("الرمز يجب أن يتكون من 4 إلى 8 أرقام."); return; }
+    btn.disabled = true;
+    fetch(API_BASE + "?token=" + encodeURIComponent(token) + "&format=json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin: pin })
+    }).then(parse).then(function (res) {
+      var b = res.body;
+      if (b.ok && b.unlock) {
+        unlock = b.unlock;
+        try { sessionStorage.setItem("dh_unlock", unlock); } catch (e) {}
+        load(true);
+        return;
+      }
+      if (b.error === "PIN_LOCKED") showPin("تم تقييد التحقق مؤقتاً لكثرة المحاولات الخاطئة. حاول بعد 15 دقيقة.");
+      else if (b.error === "LINK_UNAVAILABLE") showMessage("الرابط غير متاح", "انتهت صلاحية هذا الرابط أو تم إيقافه من قِبل المتجر.");
+      else showPin("رمز PIN غير صحيح.");
+    }).catch(function () { showPin("تعذر الاتصال. تحقق من الإنترنت وحاول مجدداً."); });
+  }
 
-  const rows = (txs ?? []).map((tx: Record<string, unknown>) => {
-    const curr = String(tx.currency_code || biz.currency_code || "TRY").toUpperCase();
-    const scale = Number(tx.minor_scale ?? scaleMap.get(curr) ?? 2);
+  function load(isFirst, manual) {
+    if (!token || token.length < 16) {
+      showMessage("رابط غير صالح", "يرجى التأكد من صحة رابط كشف الحساب المشارك معك.");
+      return Promise.resolve();
+    }
+    var url = API_BASE + "?token=" + encodeURIComponent(token) + "&format=json" + (isFirst ? "&open=1" : "");
+    var headers = {};
+    if (unlock) headers["x-share-unlock"] = unlock;
+    return fetch(url, { headers: headers, cache: "no-store" }).then(parse).then(function (res) {
+      var b = res.body;
+      if (res.status === 200 && Array.isArray(b.balances) && Array.isArray(b.rows)) { render(b); return; }
+      switch (b.error) {
+        case "PIN_REQUIRED":
+          unlock = ""; try { sessionStorage.removeItem("dh_unlock"); } catch (e) {}
+          showPin(""); break;
+        case "LINK_DISABLED":
+          showMessage("تم تعطيل الرابط", "قام صاحب المتجر بإيقاف مشاركة كشف الحساب لهذا الرابط."); break;
+        case "LINK_EXPIRED":
+          showMessage("انتهت صلاحية الرابط", "انتهت مدة الصلاحية المحددة لهذا الرابط."); break;
+        case "CUSTOMER_UNAVAILABLE":
+          showMessage("الحساب غير متاح", "لا يمكن عرض كشف الحساب لأن حساب العميل مؤرشف أو مدمج."); break;
+        case "INVALID_TOKEN":
+          showMessage("رابط غير صالح", "يرجى التأكد من صحة رابط كشف الحساب المشارك معك."); break;
+        case "LINK_NOT_FOUND":
+          showMessage("رابط غير موجود", "انتهت صلاحية هذا الرابط أو تم استبداله برابط أحدث."); break;
+        default:
+          if (isFirst) showMessage("تعذر تحميل الكشف", "حدث خطأ غير متوقع. حاول لاحقاً.");
+      }
+    }).catch(function () {
+      if (isFirst) showMessage("تعذر الاتصال", "تعذر تحميل كشف الحساب حالياً. تحقق من الإنترنت وحاول لاحقاً.");
+    });
+  }
+
+  function build() {
+    clearApp();
+    var wrap = h("div", "wrap");
+
+    var header = h("div", "header");
+    var row = h("div", "brand-row");
+    var store = h("div", "store");
+    var pill = h("div", "live-pill");
+    pill.appendChild(h("span", "dot"));
+    pill.appendChild(h("span", "", "كشف حساب مباشر (للقراءة فقط)"));
+    row.appendChild(store); row.appendChild(pill);
+    var meta = h("div", "meta");
+    header.appendChild(row); header.appendChild(meta);
+
+    var toolbar = h("div", "toolbar no-print");
+    toolbar.appendChild(h("div", "note", "يتم تحديث الحركات والأرصدة تلقائياً كل 20 ثانية."));
+    var actions = h("div"); actions.style.display = "flex"; actions.style.gap = "8px";
+    var refresh = h("button", "btn primary", "تحديث الكشف الآن"); refresh.type = "button";
+    var print = h("button", "btn", "طباعة / حفظ PDF"); print.type = "button";
+    refresh.addEventListener("click", function () { load(false, true); });
+    print.addEventListener("click", function () { window.print(); });
+    actions.appendChild(refresh); actions.appendChild(print);
+    toolbar.appendChild(actions);
+
+    var balances = h("div", "balances");
+    var card = h("div", "table-card");
+    var scroll = h("div", "table-scroll");
+    var table = h("table");
+    var thead = h("thead"), trh = h("tr");
+    ["النوع", "المبلغ", "الرصيد التراكمي", "البيان", "التاريخ"].forEach(function (t) { trh.appendChild(h("th", "", t)); });
+    thead.appendChild(trh);
+    var tbody = h("tbody");
+    table.appendChild(thead); table.appendChild(tbody);
+    scroll.appendChild(table); card.appendChild(scroll);
+
+    wrap.appendChild(header); wrap.appendChild(toolbar); wrap.appendChild(balances); wrap.appendChild(card); wrap.appendChild(footer());
+    app.appendChild(wrap);
+    ui = { store: store, meta: meta, balances: balances, tbody: tbody };
+
+    stopTimer();
+    timer = setInterval(function () { if (!document.hidden && navigator.onLine) load(false); }, POLL_MS);
+  }
+
+  function metaItem(label, value, strong) {
+    var d = h("div");
+    d.appendChild(document.createTextNode(label + ": "));
+    d.appendChild(h(strong ? "strong" : "span", "", value));
+    return d;
+  }
+
+  function render(data) {
+    if (!ui) build();
+    ui.store.textContent = data.store_name || "";
+    document.title = "كشف حساب — " + (data.customer_name || "");
+
+    while (ui.meta.firstChild) ui.meta.removeChild(ui.meta.firstChild);
+    ui.meta.appendChild(metaItem("العميل", data.customer_name || "", true));
+    if (data.customer_phone) ui.meta.appendChild(metaItem("جوال العميل", data.customer_phone));
+    if (data.store_phone) ui.meta.appendChild(metaItem("هاتف المتجر", data.store_phone));
+    if (data.store_address) ui.meta.appendChild(metaItem("العنوان", data.store_address));
+    ui.meta.appendChild(metaItem("آخر تحديث", data.generated_at_formatted || ""));
+
+    while (ui.balances.firstChild) ui.balances.removeChild(ui.balances.firstChild);
+    if (data.balances.length === 0) {
+      var e = h("div", "bal-card");
+      e.appendChild(h("div", "bal-curr", "لا توجد أرصدة حالياً"));
+      e.appendChild(h("div", "bal-val", "0.00"));
+      ui.balances.appendChild(e);
+    } else {
+      data.balances.forEach(function (b) {
+        var c = h("div", "bal-card");
+        var top = h("div", "bal-top");
+        top.appendChild(h("span", "bal-curr", b.currency_code));
+        top.appendChild(h("span", "bal-status " + (b.net_balance_minor > 0 ? "due" : "clear"), b.status_label));
+        c.appendChild(top);
+        c.appendChild(h("div", "bal-val", b.net_balance_formatted));
+        c.appendChild(h("div", "bal-sub", "الديون: " + b.total_debt_formatted + " \u2022 المدفوعات: " + b.total_payment_formatted));
+        ui.balances.appendChild(c);
+      });
+    }
+
+    while (ui.tbody.firstChild) ui.tbody.removeChild(ui.tbody.firstChild);
+    if (data.rows.length === 0) {
+      var tr0 = h("tr"), td0 = h("td", "empty", "لا توجد حركات مسجلة لهذا العميل حتى الآن.");
+      td0.colSpan = 5; tr0.appendChild(td0); ui.tbody.appendChild(tr0);
+    } else {
+      data.rows.forEach(function (r) {
+        var tr = h("tr");
+        var tdKind = h("td"); tdKind.setAttribute("data-label", "النوع");
+        tdKind.appendChild(h("span", "tag " + (r.tx_kind === "DEBT" ? "debt" : "pay"), r.kind_label));
+        var tdAmt = h("td", "num", r.amount_formatted); tdAmt.setAttribute("data-label", "المبلغ");
+        var tdRun = h("td", "num bold", r.running_formatted); tdRun.setAttribute("data-label", "الرصيد التراكمي");
+        var tdDesc = h("td", "", r.description || "\u2014"); tdDesc.setAttribute("data-label", "البيان");
+        if (r.receipt_number) tdDesc.appendChild(h("span", "rc", " (" + r.receipt_number + ")"));
+        var tdDate = h("td", "date", r.date_formatted); tdDate.setAttribute("data-label", "التاريخ");
+        [tdKind, tdAmt, tdRun, tdDesc, tdDate].forEach(function (td) { tr.appendChild(td); });
+        ui.tbody.appendChild(tr);
+      });
+    }
+  }
+
+  // Start
+  app.appendChild(h("div", "foot", "جارٍ تحميل كشف الحساب\u2026"));
+  load(true);
+})();
+</script>
+</body>
+</html>  const scale = Number(tx.minor_scale ?? scaleMap.get(curr) ?? 2);
     const amount = Number(tx.amount_minor ?? 0);
     const kind = String(tx.tx_kind || "DEBT");
     const prevRun = runningByCurrency.get(curr) ?? 0;
