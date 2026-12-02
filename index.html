@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://pftuswibmovrxfnyfmxg.supabase.co; img-src data:; base-uri 'none'; form-action 'none'">
+<title>كشف حساب — ذِمَم | DHIMAM</title>
+<style>
+  :root { --bg:#F4F8F6; --card:#FFFFFF; --brand:#059669; --brand-deep:#0B6E4F; --ink:#0F1E17; --muted:#566A60; --line:#E1ECE6; --debt:#C22B2B; --pay:#059669; }
+  * { box-sizing:border-box; }
+  html { -webkit-text-size-adjust:100%; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--ink); line-height:1.55;
+         font-family: "Segoe UI", system-ui, -apple-system, Tahoma, Arial, sans-serif; }
+  .wrap { max-width:920px; margin:0 auto; }
+  .center { min-height:calc(100vh - 32px); display:flex; align-items:center; justify-content:center; }
+  .msg-card { width:100%; max-width:440px; background:var(--card); border:1px solid var(--line); border-radius:22px; padding:28px; text-align:center; box-shadow:0 14px 32px rgba(5,150,105,.10); }
+  .msg-card h1 { margin:0 0 8px; font-size:20px; color:var(--brand-deep); }
+  .msg-card p { margin:0 0 18px; color:var(--muted); font-size:14px; line-height:1.7; }
+  .badge { display:inline-block; padding:6px 14px; border-radius:99px; font-size:12px; font-weight:700; margin-bottom:14px; }
+  .badge.ok { background:#E6F7F0; color:var(--brand); }
+  .badge.bad { background:#FCE8E6; color:#B3261E; }
+  .err { background:#FDECEC; color:#B3261E; border-radius:10px; padding:10px; font-size:13px; margin-bottom:12px; }
+  input { width:100%; padding:13px 16px; border:1.5px solid #CFE0D7; border-radius:12px; font-size:20px; text-align:center; letter-spacing:5px; margin-bottom:12px; background:#fff; color:var(--ink); }
+  .btn { border:1px solid var(--line); background:#fff; color:var(--brand-deep); padding:10px 16px; border-radius:12px; font-weight:700; font-size:13px; cursor:pointer; font-family:inherit; }
+  .btn.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+  .btn.wide { width:100%; padding:13px; font-size:15px; }
+  .btn:disabled { opacity:.6; cursor:wait; }
+  .foot { margin-top:16px; font-size:12px; color:var(--muted); text-align:center; }
+
+  .header { background:linear-gradient(135deg,#059669,#0B6E4F); color:#fff; border-radius:22px; padding:22px; box-shadow:0 12px 28px rgba(5,150,105,.18); }
+  .brand-row { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+  .store { font-size:22px; font-weight:800; }
+  .live-pill { background:rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.28); border-radius:999px; padding:5px 12px; font-size:12px; display:inline-flex; align-items:center; gap:6px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#A7F3D0; display:inline-block; }
+  .meta { margin-top:12px; font-size:13px; opacity:.96; display:flex; flex-wrap:wrap; gap:6px 18px; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center; margin:14px 0; }
+  .toolbar .note { font-size:12px; color:var(--muted); }
+  .balances { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:12px; margin-bottom:16px; }
+  .bal-card { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:16px; }
+  .bal-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+  .bal-curr { font-weight:800; font-size:14px; color:var(--brand-deep); }
+  .bal-status { font-size:11px; padding:3px 9px; border-radius:99px; font-weight:700; }
+  .bal-status.due { background:#FDECEC; color:var(--debt); }
+  .bal-status.clear { background:#E6F7F0; color:var(--pay); }
+  .bal-val { font-size:24px; font-weight:800; margin:4px 0; direction:ltr; text-align:right; }
+  .bal-sub { font-size:12px; color:var(--muted); }
+  .table-card { background:var(--card); border:1px solid var(--line); border-radius:18px; overflow:hidden; }
+  .table-scroll { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { background:#EEF7F2; color:var(--brand-deep); padding:12px 10px; text-align:right; font-weight:800; white-space:nowrap; }
+  td { padding:11px 10px; border-top:1px solid var(--line); vertical-align:top; }
+  td.num { direction:ltr; text-align:right; white-space:nowrap; }
+  td.bold { font-weight:800; }
+  td.date { font-size:12px; color:var(--muted); white-space:nowrap; }
+  td.empty { text-align:center; padding:26px; color:var(--muted); }
+  .tag { display:inline-block; padding:3px 9px; border-radius:8px; font-size:11px; font-weight:700; white-space:nowrap; }
+  .tag.debt { background:#FDECEC; color:var(--debt); }
+  .tag.pay { background:#E6F7F0; color:var(--pay); }
+  .rc { color:var(--muted); font-size:11px; }
+
+  @media (max-width:640px) {
+    body { padding:12px; }
+    table, tbody, tr, td { display:block; }
+    thead { display:none; }
+    tr { border-top:1px solid var(--line); padding:10px 12px; }
+    tr:first-child { border-top:0; }
+    td { border:0; padding:4px 0; display:flex; justify-content:space-between; align-items:flex-start; gap:14px; text-align:left; }
+    td::before { content:attr(data-label); color:var(--muted); font-weight:700; font-size:12px; flex-shrink:0; }
+    td.num, td.date { white-space:normal; }
+    td.empty { display:block; text-align:center; }
+    td.empty::before { content:none; }
+  }
+  @media print {
+    body { background:#fff; padding:0; }
+    .no-print { display:none !important; }
+    .header { box-shadow:none; -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  "use strict";
+
+  var API_BASE = "https://pftuswibmovrxfnyfmxg.supabase.co/functions/v1/customer-statement-share";
+  var POLL_MS = 20000;
+
+  var app = document.getElementById("app");
+  var token = readToken();
+  var unlock = "";
+  try { unlock = sessionStorage.getItem("dh_unlock") || ""; } catch (e) {}
+  var timer = null;
+  var ui = null; // references to the statement DOM once built
+
+  function readToken() {
+    var m = (location.hash || "").match(/[#&]t=([^&]+)/);
+    if (m) { try { return decodeURIComponent(m[1]).trim(); } catch (e) {} }
+    var q = new URLSearchParams(location.search).get("token");
+    return q ? q.trim() : "";
+  }
+
+  function h(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+  function clearApp() { while (app.firstChild) app.removeChild(app.firstChild); ui = null; }
+  function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
+  function footer() { return h("div", "foot", "ذِمَم | DHIMAM \u2022 المطور: عبد الواحد \u2022 رابط قراءة فقط مخصص لهذا الحساب"); }
+
+  function showMessage(title, msg) {
+    stopTimer(); clearApp();
+    var box = h("div", "center");
+    var c = h("div", "msg-card");
+    c.appendChild(h("div", "badge bad", "رابط غير متاح"));
+    c.appendChild(h("h1", "", title));
+    c.appendChild(h("p", "", msg));
+    c.appendChild(footer());
+    box.appendChild(c); app.appendChild(box);
+  }
+
+  function showPin(errText) {
+    stopTimer(); clearApp();
+    var box = h("div", "center");
+    var c = h("form", "msg-card");
+    c.appendChild(h("div", "badge ok", "كشف حساب محمي برمز PIN"));
+    c.appendChild(h("h1", "", "أدخل رمز العرض"));
+    c.appendChild(h("p", "", "هذا الكشف محمي برمز سري يقدمه لك صاحب المتجر للعرض فقط."));
+    if (errText) c.appendChild(h("div", "err", errText));
+    var input = h("input");
+    input.type = "password";
+    input.setAttribute("inputmode", "numeric");
+    input.setAttribute("autocomplete", "off");
+    input.maxLength = 8;
+    input.placeholder = "\u2022\u2022\u2022\u2022";
+    input.required = true;
+    var btn = h("button", "btn primary wide", "فتح كشف الحساب");
+    btn.type = "submit";
+    c.appendChild(input); c.appendChild(btn); c.appendChild(footer());
+    c.addEventListener("submit", function (ev) { ev.preventDefault(); submitPin(input.value.trim(), btn); });
+    box.appendChild(c); app.appendChild(box);
+    setTimeout(function () { input.focus(); }, 60);
+  }
+
+  function parse(r) {
+    return r.json().catch(function () { return {}; }).then(function (j) { return { status: r.status, body: j || {} }; });
+  }
+
+  function submitPin(pin, btn) {
+    if (!/^\d{4,8}$/.test(pin)) { showPin("الرمز يجب أن يتكون من 4 إلى 8 أرقام."); return; }
+    btn.disabled = true;
+    fetch(API_BASE + "?token=" + encodeURIComponent(token) + "&format=json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin: pin })
+    }).then(parse).then(function (res) {
+      var b = res.body;
+      if (b.ok && b.unlock) {
+        unlock = b.unlock;
+        try { sessionStorage.setItem("dh_unlock", unlock); } catch (e) {}
+        load(true);
+        return;
+      }
+      if (b.error === "PIN_LOCKED") showPin("تم تقييد التحقق مؤقتاً لكثرة المحاولات الخاطئة. حاول بعد 15 دقيقة.");
+      else if (b.error === "LINK_UNAVAILABLE") showMessage("الرابط غير متاح", "انتهت صلاحية هذا الرابط أو تم إيقافه من قِبل المتجر.");
+      else showPin("رمز PIN غير صحيح.");
+    }).catch(function () { showPin("تعذر الاتصال. تحقق من الإنترنت وحاول مجدداً."); });
+  }
+
+  function load(isFirst, manual) {
+    if (!token || token.length < 16) {
+      showMessage("رابط غير صالح", "يرجى التأكد من صحة رابط كشف الحساب المشارك معك.");
+      return Promise.resolve();
+    }
+    var url = API_BASE + "?token=" + encodeURIComponent(token) + "&format=json" + (isFirst ? "&open=1" : "");
+    var headers = {};
+    if (unlock) headers["x-share-unlock"] = unlock;
+    return fetch(url, { headers: headers, cache: "no-store" }).then(parse).then(function (res) {
+      var b = res.body;
+      if (res.status === 200 && Array.isArray(b.balances) && Array.isArray(b.rows)) { render(b); return; }
+      switch (b.error) {
+        case "PIN_REQUIRED":
+          unlock = ""; try { sessionStorage.removeItem("dh_unlock"); } catch (e) {}
+          showPin(""); break;
+        case "LINK_DISABLED":
+          showMessage("تم تعطيل الرابط", "قام صاحب المتجر بإيقاف مشاركة كشف الحساب لهذا الرابط."); break;
+        case "LINK_EXPIRED":
+          showMessage("انتهت صلاحية الرابط", "انتهت مدة الصلاحية المحددة لهذا الرابط."); break;
+        case "CUSTOMER_UNAVAILABLE":
+          showMessage("الحساب غير متاح", "لا يمكن عرض كشف الحساب لأن حساب العميل مؤرشف أو مدمج."); break;
+        case "INVALID_TOKEN":
+          showMessage("رابط غير صالح", "يرجى التأكد من صحة رابط كشف الحساب المشارك معك."); break;
+        case "LINK_NOT_FOUND":
+          showMessage("رابط غير موجود", "انتهت صلاحية هذا الرابط أو تم استبداله برابط أحدث."); break;
+        default:
+          if (isFirst) showMessage("تعذر تحميل الكشف", "حدث خطأ غير متوقع. حاول لاحقاً.");
+      }
+    }).catch(function () {
+      if (isFirst) showMessage("تعذر الاتصال", "تعذر تحميل كشف الحساب حالياً. تحقق من الإنترنت وحاول لاحقاً.");
+    });
+  }
+
+  function build() {
+    clearApp();
+    var wrap = h("div", "wrap");
+
+    var header = h("div", "header");
+    var row = h("div", "brand-row");
+    var store = h("div", "store");
+    var pill = h("div", "live-pill");
+    pill.appendChild(h("span", "dot"));
+    pill.appendChild(h("span", "", "كشف حساب مباشر (للقراءة فقط)"));
+    row.appendChild(store); row.appendChild(pill);
+    var meta = h("div", "meta");
+    header.appendChild(row); header.appendChild(meta);
+
+    var toolbar = h("div", "toolbar no-print");
+    toolbar.appendChild(h("div", "note", "يتم تحديث الحركات والأرصدة تلقائياً كل 20 ثانية."));
+    var actions = h("div"); actions.style.display = "flex"; actions.style.gap = "8px";
+    var refresh = h("button", "btn primary", "تحديث الكشف الآن"); refresh.type = "button";
+    var print = h("button", "btn", "طباعة / حفظ PDF"); print.type = "button";
+    refresh.addEventListener("click", function () { load(false, true); });
+    print.addEventListener("click", function () { window.print(); });
+    actions.appendChild(refresh); actions.appendChild(print);
+    toolbar.appendChild(actions);
+
+    var balances = h("div", "balances");
+    var card = h("div", "table-card");
+    var scroll = h("div", "table-scroll");
+    var table = h("table");
+    var thead = h("thead"), trh = h("tr");
+    ["النوع", "المبلغ", "الرصيد التراكمي", "البيان", "التاريخ"].forEach(function (t) { trh.appendChild(h("th", "", t)); });
+    thead.appendChild(trh);
+    var tbody = h("tbody");
+    table.appendChild(thead); table.appendChild(tbody);
+    scroll.appendChild(table); card.appendChild(scroll);
+
+    wrap.appendChild(header); wrap.appendChild(toolbar); wrap.appendChild(balances); wrap.appendChild(card); wrap.appendChild(footer());
+    app.appendChild(wrap);
+    ui = { store: store, meta: meta, balances: balances, tbody: tbody };
+
+    stopTimer();
+    timer = setInterval(function () { if (!document.hidden && navigator.onLine) load(false); }, POLL_MS);
+  }
+
+  function metaItem(label, value, strong) {
+    var d = h("div");
+    d.appendChild(document.createTextNode(label + ": "));
+    d.appendChild(h(strong ? "strong" : "span", "", value));
+    return d;
+  }
+
+  function render(data) {
+    if (!ui) build();
+    ui.store.textContent = data.store_name || "";
+    document.title = "كشف حساب — " + (data.customer_name || "");
+
+    while (ui.meta.firstChild) ui.meta.removeChild(ui.meta.firstChild);
+    ui.meta.appendChild(metaItem("العميل", data.customer_name || "", true));
+    if (data.customer_phone) ui.meta.appendChild(metaItem("جوال العميل", data.customer_phone));
+    if (data.store_phone) ui.meta.appendChild(metaItem("هاتف المتجر", data.store_phone));
+    if (data.store_address) ui.meta.appendChild(metaItem("العنوان", data.store_address));
+    ui.meta.appendChild(metaItem("آخر تحديث", data.generated_at_formatted || ""));
+
+    while (ui.balances.firstChild) ui.balances.removeChild(ui.balances.firstChild);
+    if (data.balances.length === 0) {
+      var e = h("div", "bal-card");
+      e.appendChild(h("div", "bal-curr", "لا توجد أرصدة حالياً"));
+      e.appendChild(h("div", "bal-val", "0.00"));
+      ui.balances.appendChild(e);
+    } else {
+      data.balances.forEach(function (b) {
+        var c = h("div", "bal-card");
+        var top = h("div", "bal-top");
+        top.appendChild(h("span", "bal-curr", b.currency_code));
+        top.appendChild(h("span", "bal-status " + (b.net_balance_minor > 0 ? "due" : "clear"), b.status_label));
+        c.appendChild(top);
+        c.appendChild(h("div", "bal-val", b.net_balance_formatted));
+        c.appendChild(h("div", "bal-sub", "الديون: " + b.total_debt_formatted + " \u2022 المدفوعات: " + b.total_payment_formatted));
+        ui.balances.appendChild(c);
+      });
+    }
+
+    while (ui.tbody.firstChild) ui.tbody.removeChild(ui.tbody.firstChild);
+    if (data.rows.length === 0) {
+      var tr0 = h("tr"), td0 = h("td", "empty", "لا توجد حركات مسجلة لهذا العميل حتى الآن.");
+      td0.colSpan = 5; tr0.appendChild(td0); ui.tbody.appendChild(tr0);
+    } else {
+      data.rows.forEach(function (r) {
+        var tr = h("tr");
+        var tdKind = h("td"); tdKind.setAttribute("data-label", "النوع");
+        tdKind.appendChild(h("span", "tag " + (r.tx_kind === "DEBT" ? "debt" : "pay"), r.kind_label));
+        var tdAmt = h("td", "num", r.amount_formatted); tdAmt.setAttribute("data-label", "المبلغ");
+        var tdRun = h("td", "num bold", r.running_formatted); tdRun.setAttribute("data-label", "الرصيد التراكمي");
+        var tdDesc = h("td", "", r.description || "\u2014"); tdDesc.setAttribute("data-label", "البيان");
+        if (r.receipt_number) tdDesc.appendChild(h("span", "rc", " (" + r.receipt_number + ")"));
+        var tdDate = h("td", "date", r.date_formatted); tdDate.setAttribute("data-label", "التاريخ");
+        [tdKind, tdAmt, tdRun, tdDesc, tdDate].forEach(function (td) { tr.appendChild(td); });
+        ui.tbody.appendChild(tr);
+      });
+    }
+  }
+
+  // Start
+  app.appendChild(h("div", "foot", "جارٍ تحميل كشف الحساب\u2026"));
+  load(true);
+})();
+</script>
+</body>
+</html>
